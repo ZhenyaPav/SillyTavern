@@ -852,28 +852,41 @@ export async function forwardFetchResponse(from, to, { transformErrorText, reque
     }
 
     if (from.body && to.socket) {
+        const socket = to.socket;
         const keepAlive = eventStream && isClientResponse(to)
             ? startSseKeepAlive({
                 write: comment => to.write(comment),
                 isOpen: () => !to.writableEnded && !to.destroyed,
             })
             : null;
-        const stopKeepAlive = () => keepAlive?.stop();
-        to.once?.('finish', stopKeepAlive);
-
-        from.body.pipe(to);
-
-        to.socket.on('close', function () {
-            stopKeepAlive();
+        let cleanedUp = false;
+        const cleanup = () => {
+            if (cleanedUp) {
+                return;
+            }
+            cleanedUp = true;
+            keepAlive?.stop();
+            socket?.off?.('close', onSocketClose);
+        };
+        const onSocketClose = () => {
+            cleanup();
             if (from.body instanceof Readable) from.body.destroy(); // Close the remote stream
 
             to.end(); // End the Express response
-        });
+        };
+        to.once?.('finish', cleanup);
+        socket.once('close', onSocketClose);
+
+        from.body.pipe(to);
 
         from.body.on('end', function () {
-            stopKeepAlive();
+            cleanup();
             console.info('Streaming request finished');
             to.end();
+        });
+
+        from.body.on('error', function () {
+            cleanup();
         });
     } else {
         to.end();

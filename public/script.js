@@ -804,13 +804,14 @@ async function firstLoadInit() {
     initItemizedPrompts();
     initAccessibility();
     initSwipePicker();
+    initHeldGenerationRecovery();
     addDebugFunctions();
     doDailyExtensionUpdatesCheck();
     await eventSource.emit(event_types.APP_INITIALIZED);
     await initLoaderHandle.hide();
     await fixViewport();
     await eventSource.emit(event_types.APP_READY);
-    initHeldGenerationRecovery();
+    scheduleHeldGenerationRecovery(250);
 }
 
 async function fixViewport() {
@@ -6442,7 +6443,17 @@ async function applyHeldGeneration(job, headers, isCurrent) {
     };
     if (!isCurrent()) return;
     let target = getHeldReplyTarget(chat, ctx, job.id);
-    if (!target) return;
+    if (!target) {
+        console.warn('[ResumableGen] Skipped held reply because chat anchor no longer matches', {
+            id: job.id,
+            type: ctx.type,
+            expectedChatLength: ctx.chatLength,
+            actualChatLength: chat.length,
+            expectedLastSendDate: ctx.lastSendDate,
+            actualLastSendDate: chat[ctx.chatLength - 1]?.send_date ?? null,
+        });
+        return;
+    }
     if (target.type === 'saved') {
         if (await saveChatConditional() && isCurrent()) await discard();
         else scheduleHeldGenerationRecovery();
@@ -6467,10 +6478,10 @@ async function applyHeldGeneration(job, headers, isCurrent) {
     if (ctx.streaming) {
         let last = null;
         const read = {
-            openai: () => readChatCompletionStream(response, { chatCompletionSource: ctx.source, canMultiSwipe: true, quiet: Boolean(job.failureShown) }),
-            textgenerationwebui: () => readTextGenerationStream(response),
-            kobold: () => readKoboldStream(response),
-            novel: () => readNovelStream(response),
+            openai: () => readChatCompletionStream(response, { chatCompletionSource: ctx.source, canMultiSwipe: true, quiet: Boolean(job.failureShown), smooth: false }),
+            textgenerationwebui: () => readTextGenerationStream(response, { smooth: false }),
+            kobold: () => readKoboldStream(response, { smooth: false }),
+            novel: () => readNovelStream(response, { smooth: false }),
         }[ctx.api];
         if (!read) throw new Error(`Unsupported held reply API: ${ctx.api}`);
         for await (const value of read()()) {
@@ -6549,10 +6560,12 @@ function initHeldGenerationRecovery() {
         return;
     }
     heldRecoveryInitialized = true;
-    eventSource.on(event_types.CHAT_CHANGED, () => {
+    const onChatReady = () => {
         clearBackgroundJobIndicator();
         scheduleHeldGenerationRecovery(250);
-    });
+    };
+    eventSource.on(event_types.CHAT_CHANGED, onChatReady);
+    eventSource.on(event_types.CHAT_LOADED, onChatReady);
     if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {

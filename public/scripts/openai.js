@@ -48,7 +48,7 @@ import { forceCharacterEditorTokenize, getCustomStoppingStrings, persona_descrip
 import { SECRET_KEYS, secret_state, writeSecret, updateSecretDisplay } from './secrets.js';
 import { CUSTOM_CONNECTION_FIELDS, CUSTOM_CREDENTIAL_KEYS, CUSTOM_PROVIDER_CONTROLS, applyCustomSnapshot, captureCustomConnection, captureCustomFields, ensureCustomProviderState, getCustomAuth, getCustomProvider, listCustomProviders, normalizeCustomEndpoint, reconcileCustomCredential, settingsForCustomRequest, switchCustomProvider, validateCustomSnapshot } from './custom-providers.js';
 
-import { getEventSourceStream } from './sse-stream.js';
+import EventSourceStream, { getEventSourceStream } from './sse-stream.js';
 import {
     clamp,
     createThumbnail,
@@ -3147,9 +3147,10 @@ export async function createGenerationParameters(settings, model, type, messages
  * @param {string?} [options.chatCompletionSource]
  * @param {boolean} [options.canMultiSwipe]
  * @param {boolean} [options.quiet]
+ * @param {boolean} [options.smooth]
  */
-export function readChatCompletionStream(response, { chatCompletionSource = null, canMultiSwipe = false, quiet = false } = {}) {
-    const eventStream = getEventSourceStream();
+export function readChatCompletionStream(response, { chatCompletionSource = null, canMultiSwipe = false, quiet = false, smooth = true } = {}) {
+    const eventStream = smooth ? getEventSourceStream() : new EventSourceStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
     return async function* streamData() {

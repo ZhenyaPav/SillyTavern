@@ -20,7 +20,7 @@ import { autoSelectInstructPreset } from './instruct-mode.js';
 import {
     power_user,
 } from './power-user.js';
-import { getEventSourceStream } from './sse-stream.js';
+import EventSourceStream, { getEventSourceStream } from './sse-stream.js';
 import { getSortableDelay, versionCompare } from './utils.js';
 
 export let koboldai_settings;
@@ -230,9 +230,10 @@ function tryParseStreamingError(response, decoded) {
 /**
  * Reads a streaming KoboldAI response into an async generator.
  * @param {Response} response
+ * @param {{ smooth?: boolean }} [options]
  */
-export function readKoboldStream(response) {
-    const eventStream = getEventSourceStream();
+export function readKoboldStream(response, { smooth = true } = {}) {
+    const eventStream = smooth ? getEventSourceStream() : new EventSourceStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
 

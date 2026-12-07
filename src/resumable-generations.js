@@ -367,6 +367,9 @@ export class ResumableGeneration {
         this.cancelHooks.clear();
         this.releaseHeaderWaiters();
         this.persistToDisk();
+        if (!this.attached && !this.cancelled) {
+            console.info(`[ResumableGen] Background generation ${this.id} finished (${this.size} bytes, status ${this.statusCode ?? 200})`);
+        }
         for (const subscriber of this.subscribers) {
             subscriber.onEnd();
         }
@@ -421,6 +424,7 @@ export class ResumableGeneration {
         }
         this.cancelled = true;
         this.stopKeepAlive();
+        console.info(`[ResumableGen] Cancelled generation ${this.id}`);
         const hooks = [...this.cancelHooks];
         this.cancelHooks.clear();
         for (const hook of hooks) {
@@ -759,6 +763,9 @@ function attachResponse(request, response, generation) {
     generation.attached = true;
     const detach = observeResponseDisconnect(request, response, () => {
         generation.attached = false;
+        if (!generation.done && !generation.cancelled) {
+            console.info(`[ResumableGen] Client disconnected; continuing generation ${generation.id} in background`);
+        }
     });
     generation.commentTarget = {
         response,

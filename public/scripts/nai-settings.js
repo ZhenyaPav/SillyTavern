@@ -12,7 +12,7 @@ import {
 } from '../script.js';
 import { MAX_CONTEXT_DEFAULT, MAX_RESPONSE_DEFAULT, power_user } from './power-user.js';
 import { getTextTokens, tokenizers } from './tokenizers.js';
-import { getEventSourceStream } from './sse-stream.js';
+import EventSourceStream, { getEventSourceStream } from './sse-stream.js';
 import { fetchResumable } from './resumable-generation.js';
 import {
     getSortableDelay,
@@ -742,9 +742,10 @@ function tryParseStreamingError(response, decoded) {
 /**
  * Reads a streaming NovelAI response into an async generator.
  * @param {Response} response
+ * @param {{ smooth?: boolean }} [options]
  */
-export function readNovelStream(response) {
-    const eventStream = getEventSourceStream();
+export function readNovelStream(response, { smooth = true } = {}) {
+    const eventStream = smooth ? getEventSourceStream() : new EventSourceStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
 

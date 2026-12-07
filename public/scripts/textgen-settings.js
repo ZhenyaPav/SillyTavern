@@ -23,7 +23,7 @@ import { BIAS_CACHE, createNewLogitBiasEntry, displayLogitBias, getLogitBiasList
 import { power_user, registerDebugFunction } from './power-user.js';
 import { getActiveManualApiSamplers, loadApiSelectedSamplers, isSamplerManualPriorityEnabled } from './samplerSelect.js';
 import { SECRET_KEYS, writeSecret } from './secrets.js';
-import { getEventSourceStream } from './sse-stream.js';
+import EventSourceStream, { getEventSourceStream } from './sse-stream.js';
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { ENCODE_TOKENIZERS, TEXTGEN_TOKENIZERS, TOKENIZER_SUPPORTED_KEY, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
@@ -1291,9 +1291,10 @@ function setSettingByName(setting, value, trigger) {
  * Reads a streaming text-completions response into an async generator.
  * Shared by live requests and held-generation recovery.
  * @param {Response} response
+ * @param {{ smooth?: boolean }} [options]
  */
-export function readTextGenerationStream(response) {
-    const eventStream = getEventSourceStream();
+export function readTextGenerationStream(response, { smooth = true } = {}) {
+    const eventStream = smooth ? getEventSourceStream() : new EventSourceStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
 
