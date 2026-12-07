@@ -12882,10 +12882,8 @@ jQuery(async function () {
 
     $(window).on('beforeunload', () => {
         cancelTtsPlay();
-        if (streamingProcessor) {
-            console.log('Page reloaded. Aborting streaming...');
-            streamingProcessor.onStopStreaming();
-        }
+        // Do not call streamingProcessor.onStopStreaming() here: resumable generations
+        // continue server-side across tab close/reload and recover on next visit.
     });
 
 
