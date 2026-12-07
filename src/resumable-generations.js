@@ -1,0 +1,1060 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Buffer } from 'node:buffer';
+import express from 'express';
+import { isEventStreamContentType, startSseKeepAlive } from './sse-keep-alive.js';
+
+/**
+ * Resumable generations: LLM replies that outlive the browser connection.
+ *
+ * Any generation request tagged with `X-Generation-Id` is mirrored into an in-memory buffer
+ * while streaming (and persisted to disk once finished if it carries `X-Generation-Context`).
+ * Client socket disconnects no longer abort the upstream LLM request; only an explicit
+ * `POST /api/resumable-generations/cancel` stops it. Clients can reattach from any byte offset
+ * (`POST /resume`) or recover finished replies after a tab close/reload (`POST /list`).
+ */
+
+export const RESUMABLE_GENERATION_HEADER = 'x-generation-id';
+/**
+ * Optional base64(JSON) describing which chat and message slot the reply belongs to.
+ * Replies carrying context are listed by `POST /list` and persisted on completion so
+ * a closed/killed tab (or even a server restart) can recover and save them.
+ */
+export const RESUMABLE_GENERATION_CONTEXT_HEADER = 'x-generation-context';
+const GENERATION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+const MAX_CONTEXT_BYTES = 8 * 1024;
+/** A finished reply without chat context waits this long for the page to reconnect. */
+const FINISHED_RETENTION_MS = 15 * 60 * 1000;
+/** A finished reply that knows which chat it belongs to waits this long instead. */
+const CONTEXT_RETENTION_MS = 24 * 60 * 60 * 1000;
+/** A reply still running after this long is cancelled, attached client or not. */
+const MAX_LIFETIME_MS = 60 * 60 * 1000;
+const MAX_GENERATIONS = 200;
+/** One profile cannot hold more than this many replies, live or finished. */
+const MAX_GENERATIONS_PER_PROFILE = 20;
+const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+/** Every buffered reply together stays under this; finished replies hand their bytes back first. */
+const MAX_TOTAL_BUFFER_BYTES = 256 * 1024 * 1024;
+/** A reply serves at most this many concurrent resume readers, queued or attached. */
+const MAX_RESUME_CLIENTS = 8;
+/** A resume reader that falls behind by more than this gets dropped instead of buffered into. */
+const MAX_RESUME_BACKLOG_BYTES = 8 * 1024 * 1024;
+const SWEEP_INTERVAL_MS = 60 * 1000;
+const RESUME_HEADER_WAIT_MS = 60 * 1000;
+const PERSIST_DIR_NAME = '.resumable-generations';
+
+/** @type {Map<string, ResumableGeneration>} */
+const generations = new Map();
+/** @type {Set<string>} Profile handles whose disk store has already been hydrated this process. */
+const hydratedProfiles = new Set();
+/** @type {ReturnType<typeof setInterval>|null} */
+let sweepTimer = null;
+/** Every byte currently mirrored into the registry, across all profiles. */
+let totalBufferedBytes = 0;
+let resumeHeaderWaitMs = RESUME_HEADER_WAIT_MS;
+let diskPersistenceEnabled = true;
+
+/**
+ * @param {unknown} chunk Anything a handler may pass to response.write()
+ * @param {unknown} encoding Optional string encoding
+ * @returns {Buffer|null}
+ */
+function toBuffer(chunk, encoding) {
+    if (chunk === undefined || chunk === null) {
+        return null;
+    }
+    if (Buffer.isBuffer(chunk)) {
+        return chunk;
+    }
+    if (typeof chunk === 'string') {
+        return Buffer.from(chunk, typeof encoding === 'string' ? /** @type {BufferEncoding} */ (encoding) : 'utf8');
+    }
+    if (ArrayBuffer.isView(chunk)) {
+        return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    }
+    return null;
+}
+
+/**
+ * @param {() => void | Promise<void>} hook Cancel hook
+ */
+function runCancelHook(hook) {
+    try {
+        const result = hook();
+        if (result && typeof result.catch === 'function') {
+            result.catch(error => console.warn('Error cancelling resumable generation:', error));
+        }
+    } catch (error) {
+        console.warn('Error cancelling resumable generation:', error);
+    }
+}
+
+/**
+ * @param {string|null|undefined} userRoot
+ * @returns {string|null}
+ */
+function getPersistDir(userRoot) {
+    if (!diskPersistenceEnabled || typeof userRoot !== 'string' || !userRoot) {
+        return null;
+    }
+    return path.join(userRoot, PERSIST_DIR_NAME);
+}
+
+/**
+ * @param {string} persistDir
+ * @param {string} id
+ */
+function removePersistedFiles(persistDir, id) {
+    if (!persistDir || !GENERATION_ID_PATTERN.test(id)) {
+        return;
+    }
+    for (const ext of ['.json', '.bin']) {
+        try {
+            fs.unlinkSync(path.join(persistDir, `${id}${ext}`));
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.warn('Failed to remove persisted resumable generation file:', error?.message ?? error);
+            }
+        }
+    }
+}
+
+/**
+ * Atomically writes a buffer or string to disk via a temporary file + rename.
+ * @param {string} targetPath
+ * @param {Buffer|string} data
+ */
+function writeFileAtomicSync(targetPath, data) {
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+        fs.writeFileSync(tmpPath, data);
+        fs.renameSync(tmpPath, targetPath);
+    } catch (error) {
+        try {
+            fs.unlinkSync(tmpPath);
+        } catch {
+            // Ignore cleanup failure.
+        }
+        throw error;
+    }
+}
+
+/**
+ * @typedef {object} ResumableSubscriber
+ * @property {(chunk: Buffer) => void} onChunk Called for every byte range, replayed or live
+ * @property {() => void} onEnd Called once the reply is complete
+ * @property {() => void} [onFail] Called if the reply can no longer be served
+ */
+
+export class ResumableGeneration {
+    /**
+     * @param {string} key Registry key (`<handle>:<id>`)
+     * @param {string} id Generation id
+     * @param {string|null} [persistDir] Directory for disk persistence on completion
+     */
+    constructor(key, id, persistDir = null) {
+        this.key = key;
+        this.id = id;
+        this.persistDir = persistDir;
+        this.createdAt = Date.now();
+        /** @type {number|null} */
+        this.finishedAt = null;
+        /** @type {number|null} */
+        this.statusCode = null;
+        this.statusMessage = '';
+        /** @type {string|null} */
+        this.contentType = null;
+        this.cancelled = false;
+        this.overflowed = false;
+        /** @type {Record<string, unknown>|null} Chat/message slot the reply belongs to, if provided */
+        this.context = null;
+        /** Whether the original request's response is still open */
+        this.attached = false;
+        /** @type {Buffer[]} */
+        this.chunks = [];
+        this.size = 0;
+        /** @type {Set<() => void | Promise<void>>} */
+        this.cancelHooks = new Set();
+        /** @type {Set<ResumableSubscriber>} */
+        this.subscribers = new Set();
+        /** @type {{ resolve: () => void }[]} */
+        this.headerWaiters = [];
+        /** @type {ReturnType<typeof startSseKeepAlive>|null} */
+        this.keepAlive = null;
+        /** @type {{ response: import('express').Response, write: (comment: string) => void }|null} */
+        this.commentTarget = null;
+        this.persisted = false;
+    }
+
+    get done() {
+        return this.finishedAt !== null;
+    }
+
+    get headersReady() {
+        return this.statusCode !== null;
+    }
+
+    /**
+     * Remembers the status and content type from the first write so a replay can reproduce them.
+     * @param {import('express').Response} response Express response being written
+     */
+    captureHeaders(response) {
+        if (this.headersReady) {
+            return;
+        }
+        this.statusCode = Number(response?.statusCode) || 200;
+        this.statusMessage = String(response?.statusMessage ?? '');
+        const contentType = response?.getHeader?.('content-type');
+        this.contentType = contentType ? String(contentType) : null;
+        this.releaseHeaderWaiters();
+    }
+
+    releaseHeaderWaiters() {
+        for (const waiter of this.headerWaiters.splice(0)) {
+            waiter.resolve();
+        }
+    }
+
+    /**
+     * Waits for the handler to start answering, with a handle to cancel if the waiter disconnects.
+     * @returns {{ promise: Promise<void>, cancel: () => void }}
+     */
+    waitForHeaders() {
+        if (this.headersReady || this.done) {
+            return { promise: Promise.resolve(), cancel: () => undefined };
+        }
+        let resolve;
+        const promise = new Promise(settle => {
+            resolve = settle;
+        });
+        const waiter = { resolve: () => resolve() };
+        this.headerWaiters.push(waiter);
+        return {
+            promise,
+            cancel: () => {
+                const index = this.headerWaiters.indexOf(waiter);
+                if (index !== -1) {
+                    this.headerWaiters.splice(index, 1);
+                    resolve();
+                }
+            },
+        };
+    }
+
+    /**
+     * Gives the buffered reply bytes back to the global budget. Safe to call twice.
+     */
+    freeBuffers() {
+        totalBufferedBytes -= this.size;
+        this.chunks = [];
+        this.size = 0;
+    }
+
+    /**
+     * Persists a finished, context-tagged reply to disk so it survives a server restart.
+     */
+    persistToDisk() {
+        if (this.persisted || !this.persistDir || !this.context || this.cancelled || this.overflowed || !this.headersReady || this.size <= 0) {
+            return;
+        }
+        if (!GENERATION_ID_PATTERN.test(this.id)) {
+            return;
+        }
+        try {
+            fs.mkdirSync(this.persistDir, { recursive: true });
+            const bodyBuffer = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.size);
+            const meta = {
+                id: this.id,
+                createdAt: this.createdAt,
+                finishedAt: this.finishedAt,
+                statusCode: this.statusCode,
+                statusMessage: this.statusMessage,
+                contentType: this.contentType,
+                context: this.context,
+                size: this.size,
+            };
+            writeFileAtomicSync(path.join(this.persistDir, `${this.id}.bin`), bodyBuffer);
+            writeFileAtomicSync(path.join(this.persistDir, `${this.id}.json`), JSON.stringify(meta));
+            this.persisted = true;
+        } catch (error) {
+            console.warn('Failed to persist resumable generation to disk:', error?.message ?? error);
+        }
+    }
+
+    removeFromDisk() {
+        if (!this.persistDir) {
+            return;
+        }
+        removePersistedFiles(this.persistDir, this.id);
+        this.persisted = false;
+    }
+
+    /**
+     * @param {unknown} chunk Response bytes
+     * @param {unknown} [encoding] String encoding
+     */
+    write(chunk, encoding) {
+        if (this.done || this.overflowed) {
+            return;
+        }
+        const buffer = toBuffer(chunk, encoding);
+        if (!buffer?.length) {
+            return;
+        }
+        if (this.size + buffer.length > MAX_BUFFER_BYTES ||
+            (totalBufferedBytes + buffer.length > MAX_TOTAL_BUFFER_BYTES && !fitGlobalByteBudget(buffer.length))) {
+            this.overflowed = true;
+            this.forceDiscard();
+            return;
+        }
+        this.chunks.push(buffer);
+        this.size += buffer.length;
+        totalBufferedBytes += buffer.length;
+        for (const subscriber of this.subscribers) {
+            subscriber.onChunk(buffer);
+        }
+    }
+
+    /**
+     * Keeps a quiet event-stream reply open through proxies for whoever reads it.
+     */
+    startKeepAlive() {
+        if (this.keepAlive || !this.commentTarget || this.done || this.cancelled || this.overflowed) {
+            return;
+        }
+        this.keepAlive = startSseKeepAlive({
+            write: this.commentTarget.write,
+            isOpen: () => !this.done && !this.cancelled && !this.overflowed,
+        });
+    }
+
+    /**
+     * Starts keep-alive before the first byte when `response` is this reply's own event stream.
+     * @param {unknown} response Response the provider stream is written to
+     */
+    keepEventStreamAlive(response) {
+        const target = this.commentTarget?.response;
+        if (target && target === response && isEventStreamContentType(target.getHeader('content-type'))) {
+            this.startKeepAlive();
+        }
+    }
+
+    /**
+     * @param {unknown} chunk Bytes just written
+     * @param {unknown} encoding String encoding
+     */
+    touchKeepAlive(chunk, encoding) {
+        if (this.done || this.cancelled || this.overflowed) {
+            return;
+        }
+        if (!this.keepAlive && isEventStreamContentType(this.contentType)) {
+            this.startKeepAlive();
+        }
+        this.keepAlive?.touch(chunk, typeof encoding === 'string' ? encoding : undefined);
+    }
+
+    stopKeepAlive() {
+        this.keepAlive?.stop();
+        this.keepAlive = null;
+    }
+
+    end() {
+        if (this.done) {
+            return;
+        }
+        this.finishedAt = Date.now();
+        this.stopKeepAlive();
+        this.cancelHooks.clear();
+        this.releaseHeaderWaiters();
+        this.persistToDisk();
+        for (const subscriber of this.subscribers) {
+            subscriber.onEnd();
+        }
+        this.subscribers.clear();
+    }
+
+    forceDiscard() {
+        if (generations.get(this.key) === this) {
+            generations.delete(this.key);
+        }
+        this.removeFromDisk();
+        if (!this.done) {
+            const subscribers = [...this.subscribers];
+            this.subscribers.clear();
+            for (const subscriber of subscribers) {
+                subscriber.onFail?.();
+            }
+            this.cancel();
+            this.end();
+        } else {
+            this.subscribers.clear();
+        }
+        this.freeBuffers();
+    }
+
+    /**
+     * Registers work to run if the generation is cancelled.
+     * @param {() => void | Promise<void>} hook Cancel hook
+     * @returns {() => void} Unregister
+     */
+    onCancel(hook) {
+        if (typeof hook !== 'function' || this.done) {
+            return () => undefined;
+        }
+        if (this.cancelled) {
+            runCancelHook(hook);
+            return () => undefined;
+        }
+        this.cancelHooks.add(hook);
+        return () => this.cancelHooks.delete(hook);
+    }
+
+    /**
+     * Stops the upstream work. Safe to call more than once.
+     * @returns {boolean} Whether there was anything left to cancel
+     */
+    cancel() {
+        this.context = null;
+        this.removeFromDisk();
+        if (this.cancelled || this.done) {
+            return false;
+        }
+        this.cancelled = true;
+        this.stopKeepAlive();
+        const hooks = [...this.cancelHooks];
+        this.cancelHooks.clear();
+        for (const hook of hooks) {
+            runCancelHook(hook);
+        }
+        return true;
+    }
+
+    /**
+     * Replays everything from a byte offset, then forwards live chunks until the reply ends.
+     * @param {number} offset Bytes the subscriber already has
+     * @param {ResumableSubscriber} subscriber Sink
+     * @returns {(() => void)|null} Unsubscribe, or null when too many readers are attached
+     */
+    subscribe(offset, subscriber) {
+        if (this.subscribers.size >= MAX_RESUME_CLIENTS) {
+            return null;
+        }
+        let skip = Math.max(0, Math.min(offset, this.size));
+        for (const chunk of this.chunks) {
+            if (skip >= chunk.length) {
+                skip -= chunk.length;
+                continue;
+            }
+            subscriber.onChunk(skip > 0 ? chunk.subarray(skip) : chunk);
+            skip = 0;
+        }
+        if (this.done) {
+            subscriber.onEnd();
+            return () => undefined;
+        }
+        this.subscribers.add(subscriber);
+        return () => this.subscribers.delete(subscriber);
+    }
+}
+
+/**
+ * Tries to absorb upcoming bytes by dropping finished replies, oldest first.
+ * @param {number} needed Bytes the caller wants to append
+ * @returns {boolean} Whether the budget can take the bytes now
+ */
+function fitGlobalByteBudget(needed) {
+    for (const generation of generations.values()) {
+        if (totalBufferedBytes + needed <= MAX_TOTAL_BUFFER_BYTES) {
+            return true;
+        }
+        if (generation.done) {
+            generation.forceDiscard();
+        }
+    }
+    return totalBufferedBytes + needed <= MAX_TOTAL_BUFFER_BYTES;
+}
+
+/**
+ * @param {import('express').Request} request Express request
+ * @returns {string} Profile handle the request is authenticated as
+ */
+function getProfileHandle(request) {
+    return request?.user?.profile?.handle ?? '';
+}
+
+/**
+ * @param {import('express').Request} request Express request
+ * @param {string} id Client-chosen generation id
+ * @returns {string}
+ */
+function getGenerationKey(request, id) {
+    return `${getProfileHandle(request)}:${id}`;
+}
+
+/**
+ * Picks the reply that costs least to forget, oldest first within each group.
+ * @param {ResumableGeneration[]} candidates Replies in registration order
+ * @param {boolean} allowCancelled Whether a stopped reply that is still winding down may be picked
+ * @returns {ResumableGeneration|undefined}
+ */
+function pickDiscardable(candidates, allowCancelled) {
+    return candidates.find(generation => generation.done && !generation.context)
+        ?? (allowCancelled ? candidates.find(generation => generation.cancelled && !generation.done) : undefined)
+        ?? candidates.find(generation => generation.done);
+}
+
+/**
+ * Makes room for a new registration without evicting live replies.
+ * @param {string} handle Profile handle of the incoming registration
+ * @returns {boolean} Whether a new registration fits the caps
+ */
+function trimRegistry(handle) {
+    const prefix = `${handle}:`;
+    let owned = [...generations.entries()].filter(([key]) => key.startsWith(prefix));
+    while (owned.length >= MAX_GENERATIONS_PER_PROFILE) {
+        const victim = pickDiscardable(owned.map(([, generation]) => generation), true);
+        if (!victim) {
+            return false;
+        }
+        victim.forceDiscard();
+        owned = owned.filter(([, generation]) => generation !== victim);
+    }
+    while (generations.size >= MAX_GENERATIONS) {
+        const victim = pickDiscardable([...generations.values()], false);
+        if (!victim) {
+            return false;
+        }
+        victim.forceDiscard();
+    }
+    return true;
+}
+
+function ensureSweepTimer() {
+    if (!sweepTimer) {
+        sweepTimer = setInterval(sweepGenerations, SWEEP_INTERVAL_MS);
+        sweepTimer.unref?.();
+    }
+}
+
+/**
+ * Lazily hydrates persisted finished replies for a profile after a server restart.
+ * @param {import('express').Request} request
+ */
+function hydrateProfileFromDisk(request) {
+    const handle = getProfileHandle(request);
+    const persistDir = getPersistDir(request?.user?.directories?.root);
+    if (!persistDir || hydratedProfiles.has(handle)) {
+        return;
+    }
+    hydratedProfiles.add(handle);
+    if (!fs.existsSync(persistDir)) {
+        return;
+    }
+    let entries;
+    try {
+        entries = fs.readdirSync(persistDir);
+    } catch {
+        return;
+    }
+    const now = Date.now();
+    for (const file of entries) {
+        if (!file.endsWith('.json')) {
+            continue;
+        }
+        const id = file.slice(0, -5);
+        if (!GENERATION_ID_PATTERN.test(id)) {
+            continue;
+        }
+        const key = `${handle}:${id}`;
+        if (generations.has(key)) {
+            continue;
+        }
+        const metaPath = path.join(persistDir, file);
+        const binPath = path.join(persistDir, `${id}.bin`);
+        try {
+            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            const finishedAt = Number(meta?.finishedAt);
+            if (!meta?.context || !Number.isFinite(finishedAt) || now - finishedAt > CONTEXT_RETENTION_MS || !fs.existsSync(binPath)) {
+                removePersistedFiles(persistDir, id);
+                continue;
+            }
+            const body = fs.readFileSync(binPath);
+            if (!body.length || body.length > MAX_BUFFER_BYTES) {
+                removePersistedFiles(persistDir, id);
+                continue;
+            }
+            if (totalBufferedBytes + body.length > MAX_TOTAL_BUFFER_BYTES && !fitGlobalByteBudget(body.length)) {
+                continue;
+            }
+            if (!trimRegistry(handle)) {
+                continue;
+            }
+            const generation = new ResumableGeneration(key, id, persistDir);
+            generation.createdAt = Number(meta.createdAt) || finishedAt;
+            generation.finishedAt = finishedAt;
+            generation.statusCode = Number(meta.statusCode) || 200;
+            generation.statusMessage = String(meta.statusMessage ?? '');
+            generation.contentType = meta.contentType ? String(meta.contentType) : null;
+            generation.context = meta.context;
+            generation.chunks = [body];
+            generation.size = body.length;
+            generation.persisted = true;
+            totalBufferedBytes += body.length;
+            generations.set(key, generation);
+            ensureSweepTimer();
+        } catch (error) {
+            console.warn('Skipping corrupt persisted resumable generation:', error?.message ?? error);
+            removePersistedFiles(persistDir, id);
+        }
+    }
+}
+
+/**
+ * @param {number} [now] Current time
+ */
+function sweepGenerations(now = Date.now()) {
+    for (const generation of generations.values()) {
+        const retention = generation.context ? CONTEXT_RETENTION_MS : FINISHED_RETENTION_MS;
+        const expired = generation.done
+            ? now - generation.finishedAt > retention
+            : now - generation.createdAt > MAX_LIFETIME_MS;
+        if (expired) {
+            generation.forceDiscard();
+        }
+    }
+    if (generations.size === 0 && sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+    }
+}
+
+/**
+ * @param {string} handle Profile handle
+ * @param {string} id Client-chosen generation id
+ * @param {string} key Registry key
+ * @param {string|null} persistDir Optional persistence directory
+ * @returns {ResumableGeneration|null}
+ */
+function registerGeneration(handle, id, key, persistDir) {
+    const superseded = generations.get(key);
+    if (superseded && !superseded.done) {
+        console.info('Superseding an earlier resumable generation for the same id');
+        superseded.cancel();
+        superseded.end();
+    }
+    if (superseded) {
+        superseded.removeFromDisk();
+        superseded.freeBuffers();
+        generations.delete(key);
+    }
+
+    if (!trimRegistry(handle)) {
+        console.warn('Too many live resumable generations; serving this request without resume support');
+        return null;
+    }
+
+    const generation = new ResumableGeneration(key, id, persistDir);
+    generations.set(key, generation);
+    ensureSweepTimer();
+    return generation;
+}
+
+/**
+ * The generation registered for this request or response, if the client asked for a resumable one.
+ * @param {import('express').Request|import('express').Response|null|undefined} requestOrResponse Express request or response
+ * @returns {ResumableGeneration|null}
+ */
+export function getResumableGeneration(requestOrResponse) {
+    return requestOrResponse?.resumableGeneration ?? requestOrResponse?.req?.resumableGeneration ?? null;
+}
+
+/**
+ * @param {import('express').Response} response Express response
+ * @returns {{ aborted?: boolean, onabort?: (() => void) }|null}
+ */
+function getBunResponseHandle(response) {
+    if (!response || typeof response !== 'object') {
+        return null;
+    }
+    const symbol = Object.getOwnPropertySymbols(response).find(entry => entry.description === 'handle');
+    return (symbol && response[symbol]) || null;
+}
+
+/**
+ * Invokes `onDisconnect` once on `request` `'aborted'` or `response` `'close'`/`'finish'`,
+ * including Bun's native response `onabort` quirk.
+ * @param {import('express').Request|null|undefined} request Express request
+ * @param {import('express').Response} response Express response
+ * @param {() => void} onDisconnect Callback invoked at most once
+ * @returns {() => void} Idempotent cleanup
+ */
+function observeResponseDisconnect(request, response, onDisconnect) {
+    let done = false;
+    const handle = getBunResponseHandle(response);
+    let previousOnAbort = handle?.onabort;
+    const onHandleAbort = function () {
+        if (typeof previousOnAbort === 'function' && previousOnAbort !== onHandleAbort) {
+            try {
+                previousOnAbort.apply(this, arguments);
+            } catch {
+                // Ignore native callback errors after disconnect.
+            }
+        }
+        cleanup();
+    };
+    const bindHandleAbort = () => {
+        if (done || !handle) {
+            return;
+        }
+        if (handle.aborted) {
+            cleanup();
+            return;
+        }
+        if (handle.onabort !== onHandleAbort) {
+            if (typeof handle.onabort === 'function') {
+                previousOnAbort = handle.onabort;
+            }
+            try {
+                handle.onabort = onHandleAbort;
+            } catch {
+                // Ignore non-writable handle properties.
+            }
+        }
+    };
+    const cleanup = () => {
+        if (done) {
+            return;
+        }
+        done = true;
+        request?.off?.('aborted', cleanup);
+        request?.off?.('close', bindHandleAbort);
+        response.off?.('close', cleanup);
+        response.off?.('finish', cleanup);
+        if (handle && handle.onabort === onHandleAbort) {
+            try {
+                handle.onabort = previousOnAbort;
+            } catch {
+                // Ignore non-writable handle properties.
+            }
+        }
+        onDisconnect();
+    };
+    request?.once?.('aborted', cleanup);
+    request?.once?.('close', bindHandleAbort);
+    response.once('close', cleanup);
+    response.once('finish', cleanup);
+    bindHandleAbort();
+    return cleanup;
+}
+
+/**
+ * Mirrors every write to the generation, and keeps writes after the client is gone from throwing.
+ * @param {import('express').Request} request Express request
+ * @param {import('express').Response} response Express response
+ * @param {ResumableGeneration} generation Generation to mirror into
+ */
+function attachResponse(request, response, generation) {
+    const write = response.write;
+    const end = response.end;
+    generation.attached = true;
+    const detach = observeResponseDisconnect(request, response, () => {
+        generation.attached = false;
+    });
+    generation.commentTarget = {
+        response,
+        write: comment => {
+            if (generation.attached || generation.subscribers.size > 0) {
+                response.write(comment);
+            }
+        },
+    };
+
+    response.write = function (chunk, encoding, callback) {
+        if (typeof encoding === 'function') {
+            callback = encoding;
+            encoding = undefined;
+        }
+        generation.captureHeaders(this);
+        generation.write(chunk, encoding);
+        generation.touchKeepAlive(chunk, encoding);
+        if (!generation.attached || this.destroyed || this.writableEnded) {
+            if (typeof callback === 'function') {
+                callback();
+            }
+            return true;
+        }
+        try {
+            return write.call(this, chunk, encoding, callback);
+        } catch (error) {
+            console.warn('Resumable generation client write failed:', error?.message ?? error);
+            return false;
+        }
+    };
+
+    response.end = function (chunk, encoding, callback) {
+        if (typeof chunk === 'function') {
+            callback = chunk;
+            chunk = undefined;
+            encoding = undefined;
+        } else if (typeof encoding === 'function') {
+            callback = encoding;
+            encoding = undefined;
+        }
+        generation.captureHeaders(this);
+        generation.write(chunk, encoding);
+        generation.end();
+        const connected = generation.attached && !this.destroyed && !this.writableEnded;
+        detach();
+        if (!connected) {
+            if (typeof callback === 'function') {
+                callback();
+            }
+            return this;
+        }
+        try {
+            return end.call(this, chunk, encoding, callback);
+        } catch (error) {
+            console.warn('Resumable generation client end failed:', error?.message ?? error);
+            return this;
+        }
+    };
+}
+
+/**
+ * Registers a resumable generation when the request carries the X-Generation-Id header.
+ * @param {import('express').Request} request Express request
+ * @param {import('express').Response} response Express response
+ * @param {import('express').NextFunction} next Next middleware
+ */
+export function resumableGenerationMiddleware(request, response, next) {
+    const id = String(request.get?.(RESUMABLE_GENERATION_HEADER) ?? '');
+    if (!GENERATION_ID_PATTERN.test(id)) {
+        return next();
+    }
+    hydrateProfileFromDisk(request);
+    const persistDir = getPersistDir(request?.user?.directories?.root);
+    const generation = registerGeneration(getProfileHandle(request), id, getGenerationKey(request, id), persistDir);
+    if (!generation) {
+        return next();
+    }
+    generation.context = parseContextHeader(request.get?.(RESUMABLE_GENERATION_CONTEXT_HEADER));
+    request.resumableGeneration = generation;
+    response.resumableGeneration = generation;
+    attachResponse(request, response, generation);
+    return next();
+}
+
+/**
+ * @param {unknown} raw Header value: base64 of a UTF-8 JSON object
+ * @returns {Record<string, unknown>|null}
+ */
+function parseContextHeader(raw) {
+    if (typeof raw !== 'string' || !raw) {
+        return null;
+    }
+    try {
+        const decoded = Buffer.from(raw, 'base64');
+        if (!decoded.length || decoded.length > MAX_CONTEXT_BYTES) {
+            return null;
+        }
+        const parsed = JSON.parse(decoded.toString('utf8'));
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * @param {import('express').Request} request Express request
+ * @returns {ResumableGeneration|null}
+ */
+function findGeneration(request) {
+    hydrateProfileFromDisk(request);
+    const id = String(request.body?.id ?? '');
+    if (!GENERATION_ID_PATTERN.test(id)) {
+        return null;
+    }
+    return generations.get(getGenerationKey(request, id)) ?? null;
+}
+
+export const router = express.Router();
+
+router.post('/resume', async (request, response) => {
+    const generation = findGeneration(request);
+    if (!generation) {
+        return response.sendStatus(404);
+    }
+
+    const offset = Number(request.body?.offset ?? 0);
+    if (!Number.isInteger(offset) || offset < 0) {
+        return response.sendStatus(400);
+    }
+
+    if (!generation.headersReady && !generation.done &&
+        generation.subscribers.size + generation.headerWaiters.length >= MAX_RESUME_CLIENTS) {
+        return response.sendStatus(503);
+    }
+
+    const wait = generation.waitForHeaders();
+    let disconnected = false;
+    let unsubscribe = () => undefined;
+    const cleanup = observeResponseDisconnect(request, response, () => {
+        disconnected = true;
+        wait.cancel();
+        unsubscribe();
+    });
+    const giveUp = setTimeout(wait.cancel, resumeHeaderWaitMs);
+    await wait.promise;
+    clearTimeout(giveUp);
+
+    if (disconnected || response.destroyed || response.writableEnded) {
+        cleanup();
+        return;
+    }
+    if (!generation.headersReady && !generation.done) {
+        cleanup();
+        return response.sendStatus(504);
+    }
+    if (!generation.headersReady) {
+        cleanup();
+        return response.sendStatus(410);
+    }
+    if (offset > generation.size) {
+        cleanup();
+        return response.sendStatus(416);
+    }
+    if (generation.subscribers.size >= MAX_RESUME_CLIENTS) {
+        cleanup();
+        return response.sendStatus(429);
+    }
+
+    response.status(200);
+    response.setHeader('Cache-Control', 'no-store, no-transform');
+    response.setHeader('X-Accel-Buffering', 'no');
+    response.setHeader('X-Generation-Status', String(generation.statusCode));
+    const statusText = generation.statusMessage.replace(/[^\x20-\x7E]/g, '').slice(0, 200);
+    if (statusText) {
+        response.setHeader('X-Generation-Status-Text', statusText);
+    }
+    if (generation.contentType) {
+        response.setHeader('Content-Type', generation.contentType);
+    }
+    response.flushHeaders();
+
+    let replaying = true;
+    let replayedBytes = 0;
+    const unsub = generation.subscribe(offset, {
+        onChunk: chunk => {
+            if (disconnected || response.writableEnded || response.destroyed) {
+                return;
+            }
+            response.write(chunk);
+            if (replaying) {
+                replayedBytes += chunk.length;
+                return;
+            }
+            if (response.writableLength > MAX_RESUME_BACKLOG_BYTES + replayedBytes) {
+                cleanup();
+                response.destroy();
+            }
+        },
+        onEnd: () => {
+            if (!response.writableEnded) {
+                response.end();
+            }
+        },
+        onFail: () => response.destroy(),
+    });
+    replaying = false;
+    if (unsub) {
+        unsubscribe = unsub;
+        if (disconnected) {
+            unsubscribe();
+        }
+    }
+});
+
+router.post('/status', (request, response) => {
+    const generation = findGeneration(request);
+    if (!generation) {
+        return response.sendStatus(404);
+    }
+    response.setHeader('Cache-Control', 'no-store');
+    return response.json({ done: generation.done, headersReady: generation.headersReady, size: generation.size });
+});
+
+router.post('/cancel', (request, response) => {
+    const generation = findGeneration(request);
+    if (!generation) {
+        return response.sendStatus(404);
+    }
+    generation.cancel();
+    return response.sendStatus(204);
+});
+
+router.post('/list', (request, response) => {
+    hydrateProfileFromDisk(request);
+    const prefix = `${getProfileHandle(request)}:`;
+    const jobs = [];
+    for (const [key, generation] of generations) {
+        if (!key.startsWith(prefix) || !generation.context) {
+            continue;
+        }
+        jobs.push({
+            id: key.slice(prefix.length),
+            status: !generation.done ? 'running' : (generation.statusCode ?? 200) >= 400 ? 'failed' : 'finished',
+            attached: generation.attached || generation.subscribers.size > 0,
+            context: generation.context,
+            createdAt: generation.createdAt,
+            finishedAt: generation.finishedAt,
+            size: generation.size,
+            statusCode: generation.statusCode,
+            contentType: generation.contentType,
+        });
+    }
+    response.setHeader('Cache-Control', 'no-store');
+    return response.json({ jobs });
+});
+
+router.post('/discard', (request, response) => {
+    const generation = findGeneration(request);
+    if (!generation) {
+        return response.sendStatus(404);
+    }
+    generation.forceDiscard();
+    return response.sendStatus(204);
+});
+
+export const testExports = {
+    FINISHED_RETENTION_MS,
+    CONTEXT_RETENTION_MS,
+    MAX_LIFETIME_MS,
+    MAX_GENERATIONS,
+    MAX_GENERATIONS_PER_PROFILE,
+    MAX_BUFFER_BYTES,
+    MAX_TOTAL_BUFFER_BYTES,
+    MAX_RESUME_CLIENTS,
+    RESUME_HEADER_WAIT_MS,
+    PERSIST_DIR_NAME,
+    generations,
+    hydratedProfiles,
+    sweepGenerations,
+    get resumeHeaderWaitMs() {
+        return resumeHeaderWaitMs;
+    },
+    set resumeHeaderWaitMs(value) {
+        resumeHeaderWaitMs = value;
+    },
+    get totalBufferedBytes() {
+        return totalBufferedBytes;
+    },
+    setTotalBufferedBytes(value) {
+        totalBufferedBytes = value;
+    },
+    get diskPersistenceEnabled() {
+        return diskPersistenceEnabled;
+    },
+    set diskPersistenceEnabled(value) {
+        diskPersistenceEnabled = Boolean(value);
+    },
+};

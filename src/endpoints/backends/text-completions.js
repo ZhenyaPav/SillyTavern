@@ -14,6 +14,7 @@ import {
     OPENAI_KEYS,
 } from '../../constants.js';
 import { forwardFetchResponse, trimV1, getConfigValue } from '../../util.js';
+import { observeRequestCancellation } from '../../request-cancellation.js';
 import { setAdditionalHeaders } from '../../additional-headers.js';
 import { createHash } from 'node:crypto';
 
@@ -51,12 +52,15 @@ async function parseOllamaStream(jsonStream, request, response) {
             }
         });
 
-        request.socket.on('close', function () {
-            if (jsonStream.body instanceof Readable) jsonStream.body.destroy();
-            response.end();
+        const cancellation = observeRequestCancellation(request, response, {
+            onAbort: () => {
+                if (jsonStream.body instanceof Readable) jsonStream.body.destroy();
+                response.end();
+            },
         });
 
         jsonStream.body.on('end', () => {
+            cancellation.cleanup();
             console.info('Streaming request finished');
             response.write('data: [DONE]\n\n');
             response.end();
@@ -281,14 +285,12 @@ router.post('/generate', async function (request, response) {
         const baseUrl = request.body.api_server;
         console.debug(request.body);
 
-        const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', async function () {
-            if (request.body.api_type === TEXTGEN_TYPES.KOBOLDCPP && !response.writableEnded) {
-                await abortKoboldCppRequest(request, trimV1(baseUrl));
-            }
-
-            controller.abort();
+        const { controller } = observeRequestCancellation(request, response, {
+            onAbort: async () => {
+                if (request.body.api_type === TEXTGEN_TYPES.KOBOLDCPP && !response.writableEnded) {
+                    await abortKoboldCppRequest(request, trimV1(baseUrl));
+                }
+            },
         });
 
         let url = trimV1(baseUrl);

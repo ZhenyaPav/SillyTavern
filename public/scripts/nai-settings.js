@@ -13,6 +13,7 @@ import {
 import { MAX_CONTEXT_DEFAULT, MAX_RESPONSE_DEFAULT, power_user } from './power-user.js';
 import { getTextTokens, tokenizers } from './tokenizers.js';
 import { getEventSourceStream } from './sse-stream.js';
+import { fetchResumable } from './resumable-generation.js';
 import {
     getSortableDelay,
     getStringHash,
@@ -738,19 +739,11 @@ function tryParseStreamingError(response, decoded) {
     }
 }
 
-export async function generateNovelWithStreaming(generate_data, signal) {
-    generate_data.streaming = nai_settings.streaming_novel;
-
-    const response = await fetch('/api/novelai/generate', {
-        headers: getRequestHeaders(),
-        body: JSON.stringify(generate_data),
-        method: 'POST',
-        signal: signal,
-    });
-    if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
-        throw new Error(`Got response status ${response.status}`);
-    }
+/**
+ * Reads a streaming NovelAI response into an async generator.
+ * @param {Response} response
+ */
+export function readNovelStream(response) {
     const eventStream = getEventSourceStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
@@ -770,6 +763,22 @@ export async function generateNovelWithStreaming(generate_data, signal) {
             yield { text, swipes: [], logprobs: parseNovelAILogprobs(data.logprobs), toolCalls: [], state: {} };
         }
     };
+}
+
+export async function generateNovelWithStreaming(generate_data, signal) {
+    generate_data.streaming = nai_settings.streaming_novel;
+
+    const response = await fetchResumable('/api/novelai/generate', {
+        headers: getRequestHeaders(),
+        body: JSON.stringify(generate_data),
+        method: 'POST',
+        signal: signal,
+    });
+    if (!response.ok) {
+        tryParseStreamingError(response, await response.text());
+        throw new Error(`Got response status ${response.status}`);
+    }
+    return readNovelStream(response);
 }
 
 /**

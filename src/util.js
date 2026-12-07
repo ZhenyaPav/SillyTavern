@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import http2 from 'node:http2';
 import process from 'node:process';
 import { Readable } from 'node:stream';
+import { getResumableGeneration } from './resumable-generations.js';
+import { isRequestCancellationError } from './request-cancellation.js';
+import { isClientResponse, isEventStreamContentType, setEventStreamHeaders, startSseKeepAlive } from './sse-keep-alive.js';
 import { createRequire } from 'node:module';
 import { Buffer } from 'node:buffer';
 import { promises as dnsPromise } from 'node:dns';
@@ -735,15 +738,73 @@ export function getImages(directoryPath, sortBy = 'name', type = MEDIA_REQUEST_T
 }
 
 /**
+ * Drains an upstream fetch body to completion even after the client disconnects, so a
+ * resumable generation can be resumed or recovered later. Only an explicit cancel aborts it.
+ * @param {import('node-fetch').Response} from
+ * @param {import('express').Response} to
+ * @param {import('./resumable-generations.js').ResumableGeneration} generation
+ * @param {(() => void | Promise<void>)|null} [onDisconnect]
+ */
+function forwardResumableFetchBody(from, to, generation, onDisconnect = null) {
+    const unregisterCancel = generation.onCancel(() => {
+        try {
+            const disconnectResult = onDisconnect?.();
+            if (disconnectResult && typeof disconnectResult.catch === 'function') {
+                disconnectResult.catch(error => console.warn('Error cancelling resumable generation:', error));
+            }
+        } catch (error) {
+            console.warn('Error cancelling resumable generation:', error);
+        }
+
+        try {
+            from.body?.destroy?.();
+        } catch {
+            // Best effort; the upstream stream is going away anyway.
+        }
+
+        if (!generation.done) {
+            to.end();
+        }
+    });
+
+    const finish = () => {
+        unregisterCancel();
+        if (!generation.done) {
+            to.end();
+        }
+    };
+
+    from.body.on('data', chunk => {
+        if (!generation.done) {
+            to.write(chunk);
+        }
+    });
+
+    from.body.on('end', () => {
+        console.info('Streaming request finished');
+        finish();
+    });
+
+    from.body.on('error', error => {
+        if (!isRequestCancellationError(error)) {
+            console.warn('Streaming request failed:', error?.message ?? error);
+        }
+        finish();
+    });
+}
+
+/**
  * Pipe a fetch() response to an Express.js Response, including status code.
  * @param {import('node-fetch').Response} from The Fetch API response to pipe from.
  * @param {import('express').Response} to The Express response to pipe to.
  * @param {object} [options] Options
  * @param {(text: string) => string} [options.transformErrorText] Applied to the body of a failed response before it is
  * logged and before it is sent on, for example to remove a credential the upstream echoed back.
+ * @param {import('express').Request|null} [options.request] Optional Express request (falls back to `to.req`).
+ * @param {(() => void | Promise<void>)|null} [options.onDisconnect] Optional abort hook run when cancelled.
  * @returns {Promise<void>}
  */
-export async function forwardFetchResponse(from, to, { transformErrorText } = {}) {
+export async function forwardFetchResponse(from, to, { transformErrorText, request = null, onDisconnect = null } = {}) {
     let statusCode = from.status;
     let statusText = from.statusText;
 
@@ -775,16 +836,42 @@ export async function forwardFetchResponse(from, to, { transformErrorText } = {}
         return;
     }
 
+    const providerContentType = from.headers?.get?.('content-type');
+    const eventStream = isEventStreamContentType(providerContentType);
+    if (eventStream) {
+        setEventStreamHeaders(to, String(providerContentType).trim());
+    }
+
+    const resumableGeneration = getResumableGeneration(request) ?? getResumableGeneration(to);
+    if (from.body && resumableGeneration) {
+        if (eventStream) {
+            resumableGeneration.keepEventStreamAlive(to);
+        }
+        forwardResumableFetchBody(from, to, resumableGeneration, onDisconnect);
+        return;
+    }
+
     if (from.body && to.socket) {
+        const keepAlive = eventStream && isClientResponse(to)
+            ? startSseKeepAlive({
+                write: comment => to.write(comment),
+                isOpen: () => !to.writableEnded && !to.destroyed,
+            })
+            : null;
+        const stopKeepAlive = () => keepAlive?.stop();
+        to.once?.('finish', stopKeepAlive);
+
         from.body.pipe(to);
 
         to.socket.on('close', function () {
+            stopKeepAlive();
             if (from.body instanceof Readable) from.body.destroy(); // Close the remote stream
 
             to.end(); // End the Express response
         });
 
         from.body.on('end', function () {
+            stopKeepAlive();
             console.info('Streaming request finished');
             to.end();
         });

@@ -4,6 +4,7 @@
 * https://github.com/CncAnon1/TavernAITurbo
 */
 import { Fuse, DOMPurify } from '../lib.js';
+import { fetchResumable } from './resumable-generation.js';
 
 import {
     abortStatusCheck,
@@ -3139,6 +3140,47 @@ export async function createGenerationParameters(settings, model, type, messages
 }
 
 /**
+ * Reads a streaming chat completions response into an async generator.
+ * Shared by live requests and held-generation recovery.
+ * @param {Response} response
+ * @param {object} [options]
+ * @param {string?} [options.chatCompletionSource]
+ * @param {boolean} [options.canMultiSwipe]
+ * @param {boolean} [options.quiet]
+ */
+export function readChatCompletionStream(response, { chatCompletionSource = null, canMultiSwipe = false, quiet = false } = {}) {
+    const eventStream = getEventSourceStream();
+    response.body.pipeThrough(eventStream);
+    const reader = eventStream.readable.getReader();
+    return async function* streamData() {
+        let text = '';
+        const swipes = [];
+        const toolCalls = [];
+        const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            const rawData = value.data;
+            if (rawData === '[DONE]') return;
+            tryParseStreamingError(response, rawData, { quiet });
+            const parsed = JSON.parse(rawData);
+
+            if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
+                const swipeIndex = parsed.choices[0].index - 1;
+                // FIXME: state.reasoning should be an array to support multi-swipe
+                swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { chatCompletionSource, overrideShowThoughts: false });
+            } else {
+                text += getStreamingReply(parsed, state, { chatCompletionSource });
+            }
+
+            ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures);
+
+            yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
+        }
+    };
+}
+
+/**
  * Send a chat completion request to backend
  * @param {string} type Request type (impersonate, quiet, continue, etc)
  * @param {ChatCompletionMessage[]} messages Array of chat completion messages
@@ -3159,7 +3201,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
     await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data, { customProviderId });
 
     const generate_url = '/api/backends/chat-completions/generate';
-    const response = await fetch(generate_url, {
+    const response = await fetchResumable(generate_url, {
         method: 'POST',
         body: JSON.stringify(generate_data),
         headers: getRequestHeaders(),
@@ -3171,35 +3213,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
         throw new Error(`Got response status ${response.status}`);
     }
     if (stream) {
-        const eventStream = getEventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
-        return async function* streamData() {
-            let text = '';
-            const swipes = [];
-            const toolCalls = [];
-            const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                const rawData = value.data;
-                if (rawData === '[DONE]') return;
-                tryParseStreamingError(response, rawData);
-                const parsed = JSON.parse(rawData);
-
-                if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
-                    const swipeIndex = parsed.choices[0].index - 1;
-                    // FIXME: state.reasoning should be an array to support multi-swipe
-                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { overrideShowThoughts: false });
-                } else {
-                    text += getStreamingReply(parsed, state);
-                }
-
-                ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures);
-
-                yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
-            }
-        };
+        return readChatCompletionStream(response, { canMultiSwipe });
     } else {
         const data = await response.json();
 

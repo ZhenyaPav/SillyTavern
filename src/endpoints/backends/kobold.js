@@ -3,6 +3,7 @@ import express from 'express';
 import fetch from 'node-fetch';
 
 import { forwardFetchResponse, delay } from '../../util.js';
+import { observeRequestCancellation } from '../../request-cancellation.js';
 import { getOverrideHeaders, setAdditionalHeaders, setAdditionalHeadersByType } from '../../additional-headers.js';
 import { TEXTGEN_TYPES } from '../../constants.js';
 
@@ -16,25 +17,24 @@ router.post('/generate', async function (request, response_generate) {
     }
 
     const request_prompt = request.body.prompt;
-    const controller = new AbortController();
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', async function () {
-        if (request.body.can_abort && !response_generate.writableEnded) {
-            try {
-                console.info('Aborting Kobold generation...');
-                // send abort signal to koboldcpp
-                const abortResponse = await fetch(`${request.body.api_server}/extra/abort`, {
-                    method: 'POST',
-                });
+    const { controller } = observeRequestCancellation(request, response_generate, {
+        onAbort: async () => {
+            if (request.body.can_abort && !response_generate.writableEnded) {
+                try {
+                    console.info('Aborting Kobold generation...');
+                    // send abort signal to koboldcpp
+                    const abortResponse = await fetch(`${request.body.api_server}/extra/abort`, {
+                        method: 'POST',
+                    });
 
-                if (!abortResponse.ok) {
-                    console.error('Error sending abort request to Kobold:', abortResponse.status);
+                    if (!abortResponse.ok) {
+                        console.error('Error sending abort request to Kobold:', abortResponse.status);
+                    }
+                } catch (error) {
+                    console.error(error);
                 }
-            } catch (error) {
-                console.error(error);
             }
-        }
-        controller.abort();
+        },
     });
 
     let this_settings = {

@@ -15,6 +15,7 @@ import {
     substituteParams,
 } from '../script.js';
 import { deriveTemplatesFromChatTemplate } from './chat-templates.js';
+import { fetchResumable } from './resumable-generation.js';
 import { t } from './i18n.js';
 import { autoSelectInstructPreset, selectContextPreset, selectInstructPreset } from './instruct-mode.js';
 import { BIAS_CACHE, createNewLogitBiasEntry, displayLogitBias, getLogitBiasListResult } from './logit-bias.js';
@@ -1286,23 +1287,12 @@ function setSettingByName(setting, value, trigger) {
  * @returns {Promise<(function(): AsyncGenerator<{swipes: [], text: string, toolCalls: [], logprobs: {token: string, topLogprobs: Candidate[]}|null}, void, *>)|*>}
  * @throws {Error} - If the response status is not OK, or from within the generator
  */
-export async function generateTextGenWithStreaming(generate_data, signal) {
-    generate_data.stream = true;
-
-    const response = await fetch('/api/backends/text-completions/generate', {
-        headers: {
-            ...getRequestHeaders(),
-        },
-        body: JSON.stringify(generate_data),
-        method: 'POST',
-        signal: signal,
-    });
-
-    if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
-        throw new Error(`Got response status ${response.status}`);
-    }
-
+/**
+ * Reads a streaming text-completions response into an async generator.
+ * Shared by live requests and held-generation recovery.
+ * @param {Response} response
+ */
+export function readTextGenerationStream(response) {
     const eventStream = getEventSourceStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
@@ -1340,6 +1330,26 @@ export async function generateTextGenWithStreaming(generate_data, signal) {
             yield { text, swipes, logprobs, toolCalls, state };
         }
     };
+}
+
+export async function generateTextGenWithStreaming(generate_data, signal) {
+    generate_data.stream = true;
+
+    const response = await fetchResumable('/api/backends/text-completions/generate', {
+        headers: {
+            ...getRequestHeaders(),
+        },
+        body: JSON.stringify(generate_data),
+        method: 'POST',
+        signal: signal,
+    });
+
+    if (!response.ok) {
+        tryParseStreamingError(response, await response.text());
+        throw new Error(`Got response status ${response.status}`);
+    }
+
+    return readTextGenerationStream(response);
 }
 
 /**

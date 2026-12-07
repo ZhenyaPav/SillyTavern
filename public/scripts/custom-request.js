@@ -6,6 +6,7 @@ import { formatInstructModeChat, formatInstructModePrompt, getInstructStoppingSe
 import { getStreamingReply, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings } from './openai.js';
 import EventSourceStream from './sse-stream.js';
 import { settingsForCustomRequest } from './custom-providers.js';
+import { fetchResumable } from './resumable-generation.js';
 
 // #region Type Definitions
 /**
@@ -118,7 +119,7 @@ export class TextCompletionService {
      */
     static async sendRequest(data, extractData = true, signal = null) {
         if (!data.stream) {
-            const response = await fetch(getGenerateUrl(this.TYPE), {
+            const response = await fetchResumable(getGenerateUrl(this.TYPE), {
                 method: 'POST',
                 headers: getRequestHeaders(),
                 cache: 'no-cache',
@@ -145,7 +146,7 @@ export class TextCompletionService {
             };
         }
 
-        const response = await fetch('/api/backends/text-completions/generate', {
+        const response = await fetchResumable('/api/backends/text-completions/generate', {
             method: 'POST',
             headers: getRequestHeaders(),
             cache: 'no-cache',
@@ -461,7 +462,7 @@ export class ChatCompletionService {
      * @throws {Error}
      */
     static async sendRequest(data, extractData = true, signal = null) {
-        const response = await fetch('/api/backends/chat-completions/generate', {
+        const response = await fetchResumable('/api/backends/chat-completions/generate', {
             method: 'POST',
             headers: getRequestHeaders(),
             cache: 'no-cache',

@@ -15,6 +15,7 @@ import { humanizedDateTime, favsToHotswap, getMessageTimeStamp, dragElement, isM
 import { userStatsHandler, statMesProcess, initStats } from './scripts/stats.js';
 import {
     generateKoboldWithStreaming,
+    readKoboldStream,
     kai_settings,
     loadKoboldSettings,
     getKoboldGenerationData,
@@ -28,6 +29,7 @@ import {
     textgenerationwebui_settings as textgen_settings,
     loadTextGenSettings,
     generateTextGenWithStreaming,
+    readTextGenerationStream,
     getTextGenGenerationData,
     textgen_types,
     parseTextgenLogprobs,
@@ -102,6 +104,7 @@ import {
     setupChatCompletionPromptManager,
     prepareOpenAIMessages,
     sendOpenAIRequest,
+    readChatCompletionStream,
     loadOpenAISettings,
     oai_settings,
     openai_messages_count,
@@ -117,6 +120,7 @@ import {
 
 import {
     generateNovelWithStreaming,
+    readNovelStream,
     getNovelGenerationData,
     getKayraMaxContextTokens,
     loadNovelSettings,
@@ -133,6 +137,22 @@ import {
     showBookmarksButtons,
     updateBookmarkDisplay,
 } from './scripts/bookmarks.js';
+import {
+    fetchResumable,
+    setGenerationContext,
+    releaseGenerationContext,
+    listRecoverableGenerations,
+    openHeldGeneration,
+    discardGeneration,
+    cancelHeldGeneration,
+    heldReplyHasMore,
+    GENERATION_CONNECTION_LOST,
+} from './scripts/resumable-generation.js';
+import {
+    captureRecoveryAnchor,
+    getHeldReplyTarget,
+    matchesHeldGenerationChat,
+} from './scripts/held-generation-recovery.js';
 
 import {
     horde_settings,
@@ -790,6 +810,7 @@ async function firstLoadInit() {
     await initLoaderHandle.hide();
     await fixViewport();
     await eventSource.emit(event_types.APP_READY);
+    initHeldGenerationRecovery();
 }
 
 async function fixViewport() {
@@ -3550,7 +3571,7 @@ class StreamingProcessor {
      * @param {string} continueMessage Previous message if the type is 'continue'
      * @param {PromptReasoning} promptReasoning Prompt reasoning instance
      */
-    constructor(type, forceName2, timeStarted, continueMessage, promptReasoning) {
+    constructor(type, forceName2, timeStarted, continueMessage, promptReasoning, recoveryContext = null) {
         this.result = '';
         this.messageId = -1;
         /** @type {HTMLElement} */
@@ -3587,6 +3608,9 @@ class StreamingProcessor {
         this.images = [];
         /** @type {string?} */
         this.reasoningSignature = null;
+        /** @type {Record<string, any>|null} */
+        this.recoveryContext = recoveryContext;
+        this.connectionLost = false;
     }
 
     /**
@@ -3837,9 +3861,11 @@ class StreamingProcessor {
 
         const isAborted = this.abortController.signal.aborted;
         if (!isAborted && power_user.auto_swipe && generatedTextFiltered(text)) {
+            await saveChatWithHeldReply(this.recoveryContext);
             return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
         }
-        await saveChatConditional();
+        const keepHeld = this.connectionLost || (isAborted && await heldReplyHasMore(this.recoveryContext, getRequestHeaders()));
+        await saveChatWithHeldReply(this.recoveryContext, () => true, { keepHeld });
 
         playMessageSound();
     }
@@ -3925,6 +3951,9 @@ class StreamingProcessor {
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
             console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
         } catch (err) {
+            if (err?.code === GENERATION_CONNECTION_LOST) {
+                this.connectionLost = true;
+            }
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
                 console.error(err);
@@ -4422,6 +4451,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
     const lastMessage = chat[chat.length - 1];
 
+    let preRegenerateSnapshot = null;
+    let replaceTail = false;
     let textareaText;
     if (type !== 'regenerate' && type !== 'swipe' && type !== 'quiet' && !isImpersonate && !dryRun && !depth) {
         is_send_press = true;
@@ -4432,6 +4463,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         if (chat.length && lastMessage.is_user) {
             //do nothing? why does this check exist?
         } else if (type !== 'quiet' && type !== 'swipe' && !isImpersonate && !dryRun && !depth && chat.length) {
+            preRegenerateSnapshot = chat.slice();
+            replaceTail = type === 'regenerate';
             deleteItemizedPromptForMessage(chat.length - 1);
             chat.length = chat.length - 1;
             await removeLastMessage();
@@ -5349,6 +5382,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         return Promise.resolve();
     }
 
+    let recoveryContext = null;
+
     /**
      * Saves itemized prompt bits and calls streaming or non-streaming generation API.
      * @returns {Promise<void|*|Awaited<*>|String|{fromStream}|string|undefined|Object>}
@@ -5399,6 +5434,14 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             examplesCount: main_api !== 'openai' ? (pinExmString ? mesExamplesArray.length : count_exm_add) : oaiMessageExamples.length,
         };
 
+        const useStreaming = isStreamingEnabled() && type !== 'quiet';
+        recoveryContext = buildRecoveryContext(type, {
+            streaming: useStreaming,
+            skip: dryRun || Boolean(jsonSchema) || type === 'quiet' || isImpersonate || depth > 0,
+            snapshot: preRegenerateSnapshot ?? chat,
+            replaceTail,
+        });
+
         //console.log(additionalPromptStuff);
         const itemizedIndex = itemizedPrompts.findIndex((item) => item.mesId === additionalPromptStuff.mesId);
 
@@ -5410,14 +5453,14 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
         console.debug(`pushed prompt bits to itemizedPrompts array. Length is now: ${itemizedPrompts.length}`);
 
-        if (isStreamingEnabled() && type !== 'quiet') {
-            streamingProcessor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
+        if (useStreaming) {
+            streamingProcessor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning, recoveryContext);
             if (isContinue) {
                 // Save reply does add cycle text to the prompt, so it's not needed here
                 streamingProcessor.firstMessageText = '';
             }
 
-            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema });
+            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, recoveryContext });
 
             hideSwipeButtons();
             let getMessage = await streamingProcessor.generate();
@@ -5447,6 +5490,9 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 });
                 const shouldStopGeneration = (!invocationResult.invocations.length && shouldDeleteMessage) || invocationResult.stealthCalls.length;
                 if (hasToolCalls) {
+                    if (recoveryContext?.id) {
+                        await discardGeneration(recoveryContext.id, getRequestHeaders()).catch(() => undefined);
+                    }
                     if (shouldStopGeneration) {
                         if (Array.isArray(invocationResult.errors) && invocationResult.errors.length) {
                             ToolManager.showToolCallError(invocationResult.errors);
@@ -5473,11 +5519,17 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 });
             }
         } else {
-            return await sendGenerationRequest(type, generate_data, { jsonSchema });
+            return await sendGenerationRequest(type, generate_data, { jsonSchema, recoveryContext });
         }
     }
 
-    return finishGenerating().then(onSuccess, onError);
+    let failureShown = false;
+    return finishGenerating().then(onSuccess, onError).finally(() => {
+        releaseGenerationContext(recoveryContext, { failureShown });
+        if (recoveryContext) {
+            scheduleHeldGenerationRecovery();
+        }
+    });
 
     /**
      * Handles the successful response from the generation API.
@@ -5596,7 +5648,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         }
 
         console.debug('/api/chats/save called by /Generate');
-        await saveChatConditional();
+        await saveChatWithHeldReply(recoveryContext);
         unblockGeneration(type);
         streamingProcessor = null;
 
@@ -5617,6 +5669,9 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         // if the response JSON was thrown (novel|textgenerationwebui|kobold), show the error message
         if (typeof exception?.error?.message === 'string') {
             toastr.error(exception.error.message, t`Text generation error`, { timeOut: 10000, extendedTimeOut: 20000 });
+            failureShown = true;
+        } else if (exception?.code !== GENERATION_CONNECTION_LOST) {
+            failureShown = true;
         }
 
         unblockGeneration(type);
@@ -5639,6 +5694,12 @@ export function stopGeneration() {
     if (abortController) {
         abortController.abort('Clicked stop button');
         hideStopButton();
+        stopped = true;
+    }
+    if (activeBackgroundJobId) {
+        const jobId = activeBackgroundJobId;
+        clearBackgroundJobIndicator();
+        void cancelHeldGeneration(jobId, getRequestHeaders()).catch(() => undefined);
         stopped = true;
     }
     eventSource.emit(event_types.GENERATION_STOPPED);
@@ -6140,6 +6201,7 @@ function setInContextMessages(msgInContextCount, type) {
  * @throws {Error|object}
  */
 export async function sendGenerationRequest(type, data, options = {}) {
+    setGenerationContext(abortController.signal, options.recoveryContext ?? null);
     if (main_api === 'openai') {
         return await sendOpenAIRequest(type, data.prompt, abortController.signal, options);
     }
@@ -6148,7 +6210,7 @@ export async function sendGenerationRequest(type, data, options = {}) {
         return await generateHorde(data.prompt, data, abortController.signal, true);
     }
 
-    const response = await fetch(getGenerateUrl(main_api), {
+    const response = await fetchResumable(getGenerateUrl(main_api), {
         method: 'POST',
         headers: getRequestHeaders(),
         cache: 'no-cache',
@@ -6175,6 +6237,7 @@ export async function sendStreamingRequest(type, data, options = {}) {
         throw new Error('Generation was aborted.');
     }
 
+    setGenerationContext(streamingProcessor.abortController.signal, options.recoveryContext ?? null);
     switch (main_api) {
         case 'openai':
             return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, options);
@@ -6187,6 +6250,321 @@ export async function sendStreamingRequest(type, data, options = {}) {
         default:
             throw new Error('Streaming is enabled, but the current API does not support streaming.');
     }
+}
+
+/**
+ * Describes a main-chat generation so the server can hold and persist the reply if this
+ * tab is closed, reloaded, or suspended on mobile.
+ * @param {string} type Generation type
+ * @param {{ streaming: boolean, skip: boolean, snapshot?: any[], replaceTail?: boolean }} options
+ * @returns {Record<string, any>|null}
+ */
+function buildRecoveryContext(type, { streaming, skip, snapshot = chat, replaceTail = false }) {
+    const kind = type || 'normal';
+    if (skip) return null;
+    if (!selected_group && (this_chid === undefined || !characters[this_chid])) return null;
+    if (!['normal', 'regenerate', 'swipe', 'continue'].includes(kind)) return null;
+    const chatId = getCurrentChatId();
+    if (!chatId) return null;
+    const last = snapshot.at(-1);
+    return {
+        v: 2,
+        chatId,
+        groupId: selected_group ? String(selected_group) : null,
+        characterAvatar: characters[this_chid]?.avatar ?? null,
+        type: kind,
+        chatLength: snapshot.length,
+        ...(replaceTail ? { replaceTail: true } : {}),
+        lastSendDate: last?.send_date ?? null,
+        lastIsUser: Boolean(last?.is_user),
+        anchor: captureRecoveryAnchor(last),
+        name2,
+        api: main_api,
+        source: oai_settings.chat_completion_source,
+        textGenType: textgen_settings.type,
+        streaming,
+        startedAt: generation_started?.getTime?.() ?? Date.now(),
+    };
+}
+
+let heldRecoveryTimer;
+let heldRecoveryPromise;
+/** @type {Map<string, number>} Failed attempts to read each held reply. */
+const heldRecoveryFailures = new Map();
+/** @type {Set<string>} Running background jobs we already notified the user about. */
+const notifiedRunningJobs = new Set();
+let heldRecoveryRetries = 0;
+let heldRecoveryGeneration = 0;
+/** @type {string|null} Currently running held job for this chat (when reopened mid-generation). */
+let activeBackgroundJobId = null;
+
+function showBackgroundJobIndicator(jobId) {
+    activeBackgroundJobId = jobId;
+    if (!is_send_press && !streamingProcessor) {
+        showStopButton();
+    }
+    if (!notifiedRunningJobs.has(jobId)) {
+        notifiedRunningJobs.add(jobId);
+        toastr.info(t`A reply is still generating in the background. It will appear when finished.`, '', { preventDuplicates: true });
+    }
+}
+
+function clearBackgroundJobIndicator() {
+    if (!activeBackgroundJobId) {
+        return;
+    }
+    activeBackgroundJobId = null;
+    if (!is_send_press && !streamingProcessor) {
+        hideStopButton();
+    }
+}
+
+function scheduleHeldGenerationRecovery(delayMs = 2000) {
+    heldRecoveryRetries = 0;
+    heldRecoveryGeneration++;
+    startHeldGenerationRecoveryTimer(delayMs);
+}
+
+function startHeldGenerationRecoveryTimer(delayMs) {
+    clearTimeout(heldRecoveryTimer);
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    heldRecoveryTimer = setTimeout(() => {
+        const generation = heldRecoveryGeneration;
+        recoverHeldGenerations().then(() => {
+            if (generation === heldRecoveryGeneration) heldRecoveryRetries = 0;
+        }, error => {
+            console.warn('Held generation recovery failed', error);
+            if (generation !== heldRecoveryGeneration) return;
+            startHeldGenerationRecoveryTimer(Math.min(60000, 2000 * 2 ** heldRecoveryRetries++));
+        });
+    }, delayMs);
+}
+
+/**
+ * Stamps the generation id on the saved message and discards the server copy only after
+ * the chat save succeeds.
+ * @param {Record<string, any>|null} context
+ * @param {() => boolean} [isCurrent]
+ * @param {{ keepHeld?: boolean }} [options]
+ * @returns {Promise<boolean>}
+ */
+async function saveChatWithHeldReply(context, isCurrent = () => true, { keepHeld = false } = {}) {
+    if (!isCurrent()) return false;
+    if (keepHeld) return await saveChatConditional();
+    const message = chat.at(-1);
+    if (context?.id && message && !message.is_user) {
+        message.extra ??= {};
+        message.extra.resumable_generation_id = context.id;
+        syncMesToSwipe(chat.length - 1);
+    }
+    const saved = await saveChatConditional();
+    if (saved && context?.id && isCurrent()) {
+        await discardGeneration(context.id, getRequestHeaders()).catch(error => console.warn('Held reply acknowledgement failed', error));
+    }
+    return saved;
+}
+
+/**
+ * Checks for replies that finished (or are still running) server-side for the current chat
+ * and restores them cleanly.
+ */
+export async function recoverHeldGenerations() {
+    if (heldRecoveryPromise) {
+        scheduleHeldGenerationRecovery();
+        return heldRecoveryPromise;
+    }
+    heldRecoveryPromise = recoverHeldGenerationPass();
+    try {
+        await heldRecoveryPromise;
+    } finally {
+        heldRecoveryPromise = null;
+    }
+}
+
+async function recoverHeldGenerationPass() {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (!selected_group && (this_chid === undefined || !characters[this_chid])) {
+        clearBackgroundJobIndicator();
+        return;
+    }
+    const chatId = getCurrentChatId();
+    if (!chatId) {
+        clearBackgroundJobIndicator();
+        return;
+    }
+    const avatar = characters[this_chid]?.avatar ?? null;
+    const groupId = selected_group ? String(selected_group) : null;
+    const isCurrent = () => getCurrentChatId() === chatId
+        && (groupId ? String(selected_group ?? '') === groupId : !selected_group && characters[this_chid]?.avatar === avatar);
+    const isIdle = () => !is_send_press && !streamingProcessor;
+    if (!isIdle()) return scheduleHeldGenerationRecovery();
+
+    const headers = getRequestHeaders();
+    const jobs = await listRecoverableGenerations(headers);
+    let runningJobId = null;
+    for (const job of jobs) {
+        if (!isCurrent() || !isIdle()) return scheduleHeldGenerationRecovery();
+        const ctx = job.context;
+        if (!matchesHeldGenerationChat(ctx, { chatId, characterAvatar: avatar, groupId })) continue;
+        if (job.attached || job.status === 'running') {
+            runningJobId = job.id;
+            showBackgroundJobIndicator(job.id);
+            scheduleHeldGenerationRecovery();
+            continue;
+        }
+        try {
+            await applyHeldGeneration(job, headers, () => isCurrent() && isIdle());
+            heldRecoveryFailures.delete(job.id);
+            notifiedRunningJobs.delete(job.id);
+        } catch (error) {
+            const failures = (heldRecoveryFailures.get(job.id) ?? 0) + 1;
+            heldRecoveryFailures.set(job.id, failures);
+            if (failures < 3 || !isCurrent()) throw error;
+            heldRecoveryFailures.delete(job.id);
+            notifiedRunningJobs.delete(job.id);
+            console.warn('Held reply could not be restored', error);
+            if (!job.failureShown) toastr.error(t`A reply that ran in the background failed.`);
+            await discardGeneration(job.id, headers).catch(() => undefined);
+        }
+    }
+    if (!runningJobId) {
+        clearBackgroundJobIndicator();
+    }
+}
+
+async function applyHeldGeneration(job, headers, isCurrent) {
+    const ctx = job.context;
+    const discard = () => discardGeneration(job.id, headers);
+    const dropFailed = () => {
+        if (job.failureShown) console.warn('Held reply failed after its notice', job.id);
+        else toastr.error(t`A reply that ran in the background failed.`);
+        return discard();
+    };
+    if (!isCurrent()) return;
+    let target = getHeldReplyTarget(chat, ctx, job.id);
+    if (!target) return;
+    if (target.type === 'saved') {
+        if (await saveChatConditional() && isCurrent()) await discard();
+        else scheduleHeldGenerationRecovery();
+        return;
+    }
+
+    if (job.status === 'failed') return dropFailed();
+
+    const response = await openHeldGeneration(job.id, headers);
+    if (!isCurrent()) {
+        await response.body?.cancel();
+        return;
+    }
+    if (!response.ok) throw new Error(`Held reply failed (${response.status})`);
+
+    let getMessage = '';
+    let reasoning = '';
+    let imageUrls = [];
+    let reasoningSignature = null;
+    let swipes = [];
+    let title = '';
+    if (ctx.streaming) {
+        let last = null;
+        const read = {
+            openai: () => readChatCompletionStream(response, { chatCompletionSource: ctx.source, canMultiSwipe: true, quiet: Boolean(job.failureShown) }),
+            textgenerationwebui: () => readTextGenerationStream(response),
+            kobold: () => readKoboldStream(response),
+            novel: () => readNovelStream(response),
+        }[ctx.api];
+        if (!read) throw new Error(`Unsupported held reply API: ${ctx.api}`);
+        for await (const value of read()()) {
+            last = value;
+        }
+        getMessage = last?.text ?? '';
+        reasoning = last?.state?.reasoning ?? '';
+        imageUrls = last?.state?.images ?? [];
+        reasoningSignature = last?.state?.signature || null;
+        swipes = last?.swipes ?? [];
+    } else {
+        const data = await response.json();
+        if (data?.error) return dropFailed();
+        getMessage = extractMessageFromData(data, ctx.api);
+        title = ctx.api === 'koboldhorde' ? (data.workerName ?? '') : '';
+        const extractionOptions = { mainApi: ctx.api, chatCompletionSource: ctx.source, textGenType: ctx.textGenType };
+        reasoning = extractReasoningFromData(data, extractionOptions);
+        imageUrls = extractImagesFromData(data, { mainApi: ctx.api, chatCompletionSource: ctx.source });
+        reasoningSignature = extractReasoningSignatureFromData(data, extractionOptions);
+        swipes = extractMultiSwipes(data, ctx.type);
+    }
+
+    if (!isCurrent()) return;
+    target = getHeldReplyTarget(chat, ctx, job.id);
+    if (!target || target.type === 'saved') return;
+    const isContinue = ctx.type === 'continue';
+    getMessage = cleanUpMessage({ getMessage, isImpersonate: false, isContinue, displayIncompleteSentences: false });
+    reasoning = getRegexedString(reasoning, regex_placement.REASONING);
+    if (power_user.trim_spaces) {
+        reasoning = reasoning.trim();
+    }
+    if (!getMessage.trim() && !reasoning.trim() && !imageUrls.length) {
+        if (!job.failureShown) toastr.warning(t`A reply that finished in the background had no text to restore.`);
+        return discard();
+    }
+
+    toastr.info(t`Restoring a reply that finished in the background...`);
+    generation_started = new Date(ctx.startedAt);
+
+    // Restore the original speaking character when recovering a group chat reply.
+    if (selected_group && ctx.characterAvatar) {
+        const speakerIndex = characters.findIndex(c => c?.avatar === ctx.characterAvatar);
+        if (speakerIndex !== -1) {
+            setCharacterId(speakerIndex);
+            setCharacterName(ctx.name2 || characters[speakerIndex]?.name || name2);
+        }
+    }
+
+    if (target.type === 'regenerate') {
+        chat.pop();
+        await removeLastMessage();
+        if (!isCurrent()) return;
+    } else if (target.type === 'swipe') {
+        const tail = chat[chat.length - 1];
+        tail.swipes = Array.isArray(tail.swipes) ? tail.swipes : [tail.mes];
+        tail.swipe_id = tail.swipes.length;
+    }
+    if (target.type === 'appendFinal') {
+        chat.at(-1).extra ??= {};
+        chat.at(-1).extra.reasoning = target.reasoningPrefix ?? '';
+        getMessage = (target.prefix ?? '') + getMessage;
+    }
+    await saveReply({ type: target.type, getMessage, title, swipes, reasoning, imageUrls, reasoningSignature });
+    if (!isCurrent()) return;
+    if (!await saveChatWithHeldReply({ id: job.id }, isCurrent)) {
+        scheduleHeldGenerationRecovery();
+        return;
+    }
+    playMessageSound();
+}
+
+let heldRecoveryInitialized = false;
+
+function initHeldGenerationRecovery() {
+    if (heldRecoveryInitialized) {
+        return;
+    }
+    heldRecoveryInitialized = true;
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        clearBackgroundJobIndicator();
+        scheduleHeldGenerationRecovery(250);
+    });
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                scheduleHeldGenerationRecovery(250);
+            }
+        });
+    }
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pageshow', () => scheduleHeldGenerationRecovery(250));
+        window.addEventListener('online', () => scheduleHeldGenerationRecovery(250));
+    }
+    scheduleHeldGenerationRecovery(250);
 }
 
 /**
@@ -9454,7 +9832,7 @@ export async function saveChatConditional() {
         await waitUntilCondition(() => !isChatSaving, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
     } catch {
         console.warn('Timeout waiting for chat to save');
-        return;
+        return false;
     }
 
     try {
@@ -9471,8 +9849,10 @@ export async function saveChatConditional() {
         // Save token and prompts cache to IndexedDB storage
         saveTokenCache();
         saveItemizedPrompts(getCurrentChatId());
+        return true;
     } catch (error) {
         console.error('Error saving chat', error);
+        return false;
     } finally {
         isChatSaving = false;
     }

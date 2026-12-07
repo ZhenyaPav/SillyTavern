@@ -14,6 +14,7 @@ import {
     event_types,
 } from '../script.js';
 import { t } from './i18n.js';
+import { fetchResumable } from './resumable-generation.js';
 import { autoSelectInstructPreset } from './instruct-mode.js';
 
 import {
@@ -226,17 +227,11 @@ function tryParseStreamingError(response, decoded) {
     }
 }
 
-export async function generateKoboldWithStreaming(generate_data, signal) {
-    const response = await fetch('/api/backends/kobold/generate', {
-        headers: getRequestHeaders(),
-        body: JSON.stringify(generate_data),
-        method: 'POST',
-        signal: signal,
-    });
-    if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
-        throw new Error(`Got response status ${response.status}`);
-    }
+/**
+ * Reads a streaming KoboldAI response into an async generator.
+ * @param {Response} response
+ */
+export function readKoboldStream(response) {
     const eventStream = getEventSourceStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
@@ -254,6 +249,20 @@ export async function generateKoboldWithStreaming(generate_data, signal) {
             yield { text, swipes: [], toolCalls: [], state: {} };
         }
     };
+}
+
+export async function generateKoboldWithStreaming(generate_data, signal) {
+    const response = await fetchResumable('/api/backends/kobold/generate', {
+        headers: getRequestHeaders(),
+        body: JSON.stringify(generate_data),
+        method: 'POST',
+        signal: signal,
+    });
+    if (!response.ok) {
+        tryParseStreamingError(response, await response.text());
+        throw new Error(`Got response status ${response.status}`);
+    }
+    return readKoboldStream(response);
 }
 
 const sliders = [
